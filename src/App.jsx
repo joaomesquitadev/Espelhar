@@ -73,13 +73,13 @@ export default function App() {
         quality={host.quality}
         onSetQuality={host.setQuality}
         participants={host.participants}
-        stream={host.stream}
-        source={host.source}
+        screens={host.screens}
         error={host.error}
         audioFailed={host.audioFailed}
         onStop={host.stop}
         onStopSharing={host.stopSharing}
         onStopGuest={host.stopGuest}
+        onStopGuests={host.stopGuests}
         onShareAgain={host.shareAgain}
         onSetSharer={host.setSharer}
         onKick={host.kick}
@@ -94,11 +94,10 @@ export default function App() {
       <ViewerRoom
         code={viewer.code}
         status={viewer.status}
-        stream={viewer.stream}
+        screens={viewer.screens}
         error={viewer.error}
         roster={viewer.roster}
         meId={viewer.meId}
-        sharing={viewer.sharing}
         presenting={viewer.presenting}
         shareError={viewer.shareError}
         onStartShare={viewer.startShare}

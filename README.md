@@ -15,8 +15,10 @@ Alternativa para aplicativos que não têm espelhamento de tela (ou que removera
 - Sala com código de 6 caracteres e link de convite (`?sala=CÓDIGO`); o código pode ser trocado depois por um escolhido ou aleatório (**Trocar código**)
 - Proteção opcional da sala por senha (mínimo de 6 caracteres)
 - Até 30 espectadores na mesma sala
-- Qualidade da transmissão: 1080p a 30 fps ou 1080p a 60 fps
-- Áudio da transmissão (da aba, do sistema ou da janela, conforme o que o navegador oferece), com botão de silenciar e controle de volume para quem assiste; é possível espelhar sem áudio
+- Até 4 telas ao mesmo tempo: o anfitrião e quem tem permissão podem espelhar juntos. Cada um escolhe ver as telas **lado a lado** (grade) ou uma em **destaque** com as outras em miniatura
+- Qualidade da transmissão: 1080p a 30 fps ou 1080p a 60 fps; com mais de uma tela ao vivo, cada uma vai a 720p para a internet de envio do anfitrião dar conta
+- Áudio da transmissão (da aba, do sistema ou da janela, conforme o que o navegador oferece), com botão de silenciar e controle de volume para quem assiste; é possível espelhar sem áudio. Com várias telas, o som vem de uma por vez (a de borda dourada) e se troca pelo alto-falante da tela; para o anfitrião, o som das telas dos convidados começa desligado para não voltar na transmissão dele
+- Se uma tela não chega ou a ligação de vídeo cai, quem assiste pede de novo sozinho, sem sair da sala
 - Chat de texto na sala, pelo canal de dados P2P
 - Lista de participantes com a cidade de cada pessoa (consulta por IP via ipgeolocation.io)
 - Permissões: o anfitrião pode dar a qualquer participante a permissão de espelhar a própria tela ou torná-lo admin, que também remove pessoas, para a tela de outra pessoa e troca o código; só o anfitrião encerra a sala
@@ -32,13 +34,17 @@ Alternativa para aplicativos que não têm espelhamento de tela (ou que removera
 | Início | **Proteger com senha** | Exige senha para entrar na sala |
 | Início | **Espelhar minha tela** / **Só criar a sala, espelhar depois** | Cria a sala com ou sem transmissão imediata |
 | Início | **Entrar na sala** | Entra pelo código informado |
-| Sala (anfitrião) | **Espelhar minha tela** / **Parar de espelhar** | Inicia ou interrompe a transmissão |
+| Sala (anfitrião) | **Espelhar minha tela** / **Parar de espelhar** | Inicia ou interrompe a transmissão (com convidados espelhando: **Espelhar minha tela também** / **Parar minha tela**) |
+| Sala (anfitrião) | **Parar a tela de…** / **Parar todas as outras** | Encerra a tela de um convidado ou de todos |
+| Sala (todos) | **Grade** / **Destaque** | Mostra as telas lado a lado ou uma grande com as outras em miniatura (clique na miniatura para destacá-la) |
+| Sala (todos) | Botões sobre cada tela | Ouvir esta tela, destacar, e (anfitrião e admins) parar a tela daquela pessoa |
 | Sala (anfitrião) | **Encerrar sala** | Fecha a sala para todos |
 | Sala (anfitrião) | **Copiar link** / **Copiar código** | Copia o convite |
 | Sala (anfitrião e admins) | **Trocar código** | Aplica um novo código ou gera um **Aleatório** |
 | Sala (anfitrião) | **Qualidade** | Alterna entre 1080p·30 fps e 1080p·60 fps |
 | Sala (anfitrião) | **Mostrar prévia mesmo assim** | Liga a prévia ao espelhar uma tela inteira (desligada por padrão para evitar o efeito espelho) |
-| Sala (quem assiste) | **Ativar som** / **Silenciar** e controle de volume | Ajusta o áudio da transmissão |
+| Sala (quem assiste) | **Ativar som** / **Silenciar** e controle de volume (sobre a tela que toca o som) | Ajusta o áudio da transmissão |
+| Sala (quem tem permissão) | **Espelhar minha tela** / **Espelhar minha tela também** | Espelha a própria tela junto com as outras (desativado quando já há 4 telas) |
 | Sala (quem assiste) | **Sair** | Sai da sala |
 | Participantes | Botões por pessoa | Permitir que espelhe, tornar admin, remover da sala |
 
@@ -48,7 +54,7 @@ O app não define atalhos de teclado próprios.
 
 - Atrás de NAT restritivo ou de uma VPN (como a 1.1.1.1/WARP da Cloudflare) a conexão direta pode falhar, pois não há servidor de relay. Desligar a VPN ou trocar de rede costuma resolver.
 - Sem backend próprio: a sinalização usa o servidor público do PeerJS.
-- A qualidade real depende da velocidade de envio do anfitrião, dividida entre todos que assistem.
+- A qualidade real depende da velocidade de envio do anfitrião, dividida entre todos que assistem. Toda tela passa pelo anfitrião, então várias telas ao mesmo tempo multiplicam o que ele envia (3 telas para 10 pessoas = 30 vídeos saindo do anfitrião).
 - Fechar a aba do anfitrião fecha a sala para todos.
 - Cada navegador participa de uma sala por vez (uma aba só).
 

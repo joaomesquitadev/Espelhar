@@ -1151,6 +1151,137 @@ h1 {
   accent-color: var(--lime);
 }
 
+/* Several screens at once: a grid, or one featured with the others as thumbnails */
+
+.screens-wrap,
+.screens,
+.screens-focus {
+  display: grid;
+  gap: 12px;
+}
+
+.screens-many {
+  grid-template-columns: 1fr 1fr;
+}
+
+.screens-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.screens-bar .quality-options button {
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+
+.thumbs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border: 1px solid var(--ash);
+  border-radius: var(--radius-card);
+  background: var(--ink);
+}
+
+.tile video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.tile-heard {
+  border-color: var(--lime);
+  box-shadow: 0 0 0 1px var(--lime);
+}
+
+.tile-small {
+  border-radius: 12px;
+  cursor: pointer;
+  transition: border-color 0.2s var(--ease);
+}
+
+.tile-small:hover,
+.tile-small:focus-visible {
+  border-color: var(--graphite);
+}
+
+.tile-small .stage-size {
+  display: none;
+}
+
+.tile-free {
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  border-style: dashed;
+  background: transparent;
+  color: var(--graphite);
+  font-size: 14px;
+  text-align: center;
+}
+
+.tile-label {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 20px);
+  padding: 4px 12px 4px 4px;
+  border-radius: 9999px;
+  background: rgba(9, 9, 10, 0.85);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tile-small .tile-label {
+  left: 6px;
+  bottom: 6px;
+  font-size: 12px;
+}
+
+.avatar-sm {
+  width: 24px;
+  height: 24px;
+  font-size: 11px;
+}
+
+.tile-actions {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 6px;
+}
+
+.tile-btn {
+  background: rgba(9, 9, 10, 0.85);
+}
+
+.tile-sound {
+  left: auto;
+  right: 10px;
+  bottom: 10px;
+}
+
 /* Rooms use the width the screen gives them: the video is the point */
 
 .room:not(.room-narrow) {
@@ -1192,6 +1323,19 @@ html {
   .room {
     gap: 16px;
     padding-bottom: max(40px, env(safe-area-inset-bottom));
+  }
+
+  /* Two screens side by side are too small to read on a phone: stack them. */
+  .screens-many {
+    grid-template-columns: 1fr;
+  }
+
+  .thumbs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .tile-sound .volume {
+    display: none;
   }
 
   .hero {

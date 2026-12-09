@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { DEFAULT_QUALITY, captureScreen, raiseStartBitrate, tuneCall } from '../lib/media.js'
+import { DEFAULT_QUALITY, MAX_SCREENS, captureScreen, raiseStartBitrate, tuneCall } from '../lib/media.js'
 import { every } from '../lib/ticker.js'
 import { cleanName, cleanPlace, cleanText, getPlace, hostId, knownPlace, openViewerPeer, safeCode } from '../lib/room.js'
 
@@ -7,12 +7,16 @@ const CONNECT_TIMEOUT_MS = 20000
 const NOT_FOUND_RETRIES = 2 // a host that just lost its signalling link is back within a few seconds
 const NOT_FOUND_DELAY_MS = 3500
 const IN_ROOM = ['connecting', 'watching', 'waiting']
-const NO_SHARE = { active: false, byId: '', byName: '', audio: false }
 const CODE_REPLY_TIMEOUT_MS = 8000
 const PING_MS = 5000
 const SILENCE_MS = 45000 // the host answers every ping: this long without hearing anything means the link is dead
 const MAX_RECOVERIES = 6 // automatic rejoin attempts after the link drops, before giving up
 const RECOVERY_STEP_MS = 1500
+const MEDIA_WAIT_MS = 10000 // inside the room, a screen should arrive within this; otherwise ask the host again
+const MEDIA_RETRY_MS = 3000 // after a screen's link fails, wait a moment for a new call before asking
+const SLOW_MEDIA_TRIES = 2 // after this many requests, explain the wait on that screen
+const CALL_GRACE_MS = 10000 // a screen's call that is still connecting gets this long before it is asked for again
+const MAX_ID_LENGTH = 64
 const MAX_CHAT_LENGTH = 500
 const MAX_CHAT_HISTORY = 100
 
@@ -21,21 +25,25 @@ function cleanChat(m) {
   return { id: Number(m?.id) || 0, fromId: String(m?.fromId ?? ''), from: cleanName(m?.from), text: cleanText(m?.text, MAX_CHAT_LENGTH), ts: Number(m?.ts) || 0 }
 }
 
-/** status: idle | connecting | password | watching | waiting | ended | kicked | error */
+const cleanId = (value) => String(value ?? '').slice(0, MAX_ID_LENGTH)
+
+/**
+ * status: idle | connecting | password | watching | waiting | ended | kicked | error
+ * `screens` lists what is shown in the room, up to MAX_SCREENS at once: { id, name, audio, stream, mine, slow }.
+ * `stream` is null while that screen is still on its way; `mine` marks my own screen (a local preview).
+ */
 export function useViewer() {
   const [status, setStatus] = useState('idle')
-  const [stream, setStream] = useState(null)
+  const [screens, setScreens] = useState([])
   const [error, setError] = useState('')
   const [code, setCode] = useState('')
   const [roster, setRoster] = useState({ host: '', hostPlace: '', list: [] })
   const [meId, setMeId] = useState('')
-  const [sharing, setSharing] = useState(NO_SHARE)
-  const [localStream, setLocalStream] = useState(null)
+  const [presenting, setPresenting] = useState(false)
   const [shareError, setShareError] = useState('')
   const [messages, setMessages] = useState([])
   const peerRef = useRef(null)
   const connRef = useRef(null)
-  const callRef = useRef(null)
   const timerRef = useRef(null)
   const shareRef = useRef(null)
   const codeReply = useRef(null)
@@ -48,7 +56,97 @@ export function useViewer() {
   const notFound = useRef(0)
   const recoveries = useRef(0) // automatic rejoin attempts since the link last worked
   const retryTimer = useRef(null)
+  // Screens, as the host last described them, and what has reached me for each.
+  const listRef = useRef([]) // [{ id, name, audio }]
+  const calls = useRef(new Map()) // screen id -> incoming call
+  const remotes = useRef(new Map()) // screen id -> stream
+  const waits = useRef(new Map()) // screen id -> { timer, tries }: screens I am still waiting for
+  const slow = useRef(new Set()) // screens that keep not arriving
   statusRef.current = status
+
+  /** Inside the room: the host has answered, even if no screen has arrived yet ('connecting'). */
+  const inRoom = () =>
+    statusRef.current === 'watching' || statusRef.current === 'waiting' || (statusRef.current === 'connecting' && heard.current)
+
+  /** Rebuilds `screens` from what the host described and what has arrived, and the status that follows from it. */
+  const render = useCallback(() => {
+    const me = peerRef.current?.id
+    const local = shareRef.current?.media ?? null
+    const list = listRef.current
+    const out = list.map((x) =>
+      x.id === me
+        ? { ...x, mine: true, stream: local, slow: false }
+        : { ...x, mine: false, stream: remotes.current.get(x.id) ?? null, slow: slow.current.has(x.id) },
+    )
+    // My screen shows at once, before the host has it and lists it.
+    if (local && !list.some((x) => x.id === me)) out.push({ id: me, name: creds.current.name, audio: false, mine: true, stream: local, slow: false })
+    const shown = out.filter((x) => !x.mine || x.stream)
+    setScreens(shown)
+    setPresenting(Boolean(local))
+    if (!heard.current || !connRef.current) return
+    const next = shown.length === 0 ? 'waiting' : shown.some((x) => x.stream) ? 'watching' : 'connecting'
+    setStatus((s) => (IN_ROOM.includes(s) ? next : s))
+  }, [])
+
+  /** Stops waiting for one screen: it arrived, it ended or I left. */
+  const settleScreen = useCallback((id) => {
+    clearTimeout(waits.current.get(id)?.timer)
+    waits.current.delete(id)
+    slow.current.delete(id)
+  }, [])
+
+  /**
+   * Waits for one screen and keeps asking the host for it until it comes. The host can fail to place the call
+   * (its signalling link was reconnecting) or the call itself can fail; without this the tile would sit on
+   * "Conectando" forever.
+   */
+  const awaitScreen = useCallback(
+    (id, delay = MEDIA_WAIT_MS) => {
+      const old = waits.current.get(id)
+      clearTimeout(old?.timer)
+      const wait = { timer: 0, tries: old?.tries ?? 0 }
+      waits.current.set(id, wait)
+      const check = () => {
+        if (waits.current.get(id) !== wait) return
+        const conn = connRef.current
+        // A call for this screen is still connecting: give it time instead of replacing it with a new one.
+        const pending = calls.current.get(id)
+        if (pending && Date.now() - pending.startedAt < CALL_GRACE_MS) {
+          wait.timer = setTimeout(check, CALL_GRACE_MS - (Date.now() - pending.startedAt))
+          return
+        }
+        if (conn?.open) {
+          wait.tries++
+          if (wait.tries >= SLOW_MEDIA_TRIES && !slow.current.has(id)) {
+            slow.current.add(id)
+            render()
+          }
+          conn.send({ type: 'resend', screen: id })
+        }
+        wait.timer = setTimeout(check, MEDIA_WAIT_MS)
+      }
+      wait.timer = setTimeout(check, delay)
+    },
+    [render],
+  )
+
+  /** Forgets one screen entirely: its call, its stream and the wait for it. */
+  const dropScreen = useCallback(
+    (id) => {
+      const call = calls.current.get(id)
+      calls.current.delete(id) // first, so the close below is not taken for a failed link
+      call?.close()
+      remotes.current.delete(id)
+      settleScreen(id)
+    },
+    [settleScreen],
+  )
+
+  /** Forgets every screen: the link to the host is gone or being replaced. */
+  const dropScreens = useCallback(() => {
+    for (const id of new Set([...calls.current.keys(), ...remotes.current.keys(), ...waits.current.keys()])) dropScreen(id)
+    listRef.current = []
+  }, [dropScreen])
 
   /** Stops presenting my own screen; `notify` tells the host so it can stop relaying. */
   const stopShare = useCallback((notify = true) => {
@@ -58,7 +156,6 @@ export function useViewer() {
     current.media.getTracks().forEach((track) => track.stop())
     current.call.close()
     if (notify) connRef.current?.send({ type: 'share-stop' })
-    setLocalStream(null)
   }, [])
 
   /** Leaves for good. The host is told first so the roster updates at once; `immediate` is for a closing tab. */
@@ -67,20 +164,20 @@ export function useViewer() {
       stopShare(false)
       clearTimeout(timerRef.current)
       clearTimeout(retryTimer.current)
+      dropScreens()
       recoveries.current = 0
       const conn = connRef.current
       const peer = peerRef.current
       if (conn?.open) conn.send({ type: 'bye' })
       connRef.current = null
-      callRef.current = null
       peerRef.current = null
       if (immediate) peer?.destroy()
       else setTimeout(() => peer?.destroy(), 300) // lets the goodbye leave before the connection drops
-      setStream(null)
-      setSharing(NO_SHARE)
+      setScreens([])
+      setPresenting(false)
       setMessages([])
     },
-    [stopShare],
+    [dropScreens, stopShare],
   )
 
   const leave = useCallback(() => {
@@ -92,20 +189,25 @@ export function useViewer() {
     setStatus('idle')
   }, [teardown])
 
-  const fail = useCallback((message) => {
-    clearTimeout(timerRef.current)
-    clearTimeout(retryTimer.current)
-    recoveries.current = 0
-    setError(message)
-    setStatus('error')
-  }, [])
+  const fail = useCallback(
+    (message) => {
+      clearTimeout(timerRef.current)
+      clearTimeout(retryTimer.current)
+      dropScreens()
+      setScreens([])
+      recoveries.current = 0
+      setError(message)
+      setStatus('error')
+    },
+    [dropScreens],
+  )
 
   /**
    * The link to the host dropped without the host saying it closed the room (network blip, sleeping laptop,
    * a throttled tab). Rejoin on our own a few times; only a host that stays gone ends the room for us.
    */
   const lose = useCallback(() => {
-    if (statusRef.current !== 'watching' && statusRef.current !== 'waiting') return
+    if (!inRoom()) return
     if (recoveries.current >= MAX_RECOVERIES) {
       recoveries.current = 0
       setStatus('ended')
@@ -113,6 +215,9 @@ export function useViewer() {
     }
     const attempt = ++recoveries.current
     stopShare(false)
+    dropScreens()
+    setScreens([])
+    setPresenting(false)
     clearTimeout(timerRef.current)
     clearTimeout(retryTimer.current)
     statusRef.current = 'connecting'
@@ -121,7 +226,7 @@ export function useViewer() {
       () => joinRef.current(roomRef.current, creds.current.name, creds.current.password),
       Math.min(RECOVERY_STEP_MS * attempt, 6000),
     )
-  }, [stopShare])
+  }, [dropScreens, stopShare])
 
   const connect = useCallback(
     (roomCode) => {
@@ -132,6 +237,7 @@ export function useViewer() {
       connRef.current = conn
       roomRef.current = roomCode
       heard.current = false
+      dropScreens() // a new link: the host's first 'sharing' message says what to wait for
 
       conn.on('open', () => {
         lastHeard.current = Date.now()
@@ -175,31 +281,35 @@ export function useViewer() {
               })),
             })
             break
-          case 'sharing':
-            setSharing({
-              active: msg.active === true,
-              byId: String(msg.byId ?? ''),
-              byName: cleanName(msg.byName),
-              audio: msg.audio === true,
-            })
-            if (!msg.active) {
-              clearTimeout(timerRef.current)
-              setStream(null)
-              setStatus((s) => (IN_ROOM.includes(s) ? 'waiting' : s))
-            } else if (msg.byId === peerRef.current?.id) {
-              clearTimeout(timerRef.current)
-              setStatus('watching')
-            }
+          case 'sharing': {
+            clearTimeout(timerRef.current)
+            const me = peerRef.current?.id
+            const list = (Array.isArray(msg.list) ? msg.list : [])
+              .slice(0, MAX_SCREENS)
+              .map((x) => ({ id: cleanId(x?.id), name: cleanName(x?.name), audio: x?.audio === true }))
+              .filter((x) => x.id)
+            listRef.current = list
+            const live = new Set(list.map((x) => x.id))
+            for (const id of new Set([...calls.current.keys(), ...remotes.current.keys(), ...waits.current.keys()]))
+              if (!live.has(id)) dropScreen(id)
+            // Every screen that is not mine and has not reached me yet is on its way: watch for it.
+            for (const x of list) if (x.id !== me && !remotes.current.has(x.id) && !waits.current.has(x.id)) awaitScreen(x.id)
+            render()
             break
+          }
           case 'stop-share':
             stopShare(false)
+            render()
             break
           case 'share-denied':
             stopShare(false)
+            render()
             setShareError(
-              msg.reason === 'busy'
-                ? 'Alguém já está espelhando agora. Espere terminar.'
-                : 'Você não tem permissão para espelhar nesta sala.',
+              msg.reason === 'full' || msg.reason === 'busy'
+                ? `A sala já tem ${MAX_SCREENS} telas ao vivo. Espere alguém parar.`
+                : msg.reason === 'failed'
+                  ? 'Sua tela não chegou ao anfitrião. Tente espelhar de novo.'
+                  : 'Você não tem permissão para espelhar nesta sala.',
             )
             break
           case 'chat': {
@@ -220,6 +330,7 @@ export function useViewer() {
             if (connRef.current === conn) {
               connRef.current = null // on purpose: the close that follows is not a dropped link
               stopShare(false)
+              dropScreens()
               clearTimeout(timerRef.current)
               setStatus((s) => (IN_ROOM.includes(s) ? 'ended' : s))
             }
@@ -230,6 +341,7 @@ export function useViewer() {
             stopShare(false)
             codeReply.current?.({ code: next })
             connect(next)
+            render()
             break
           }
           case 'code-error':
@@ -263,7 +375,7 @@ export function useViewer() {
       clearTimeout(timerRef.current)
       timerRef.current = setTimeout(() => giveUp(TIMEOUT_MESSAGE), CONNECT_TIMEOUT_MS)
     },
-    [fail, lose, stopShare, teardown],
+    [awaitScreen, dropScreen, dropScreens, fail, lose, render, stopShare, teardown],
   )
 
   const join = useCallback(
@@ -293,13 +405,54 @@ export function useViewer() {
             call.close()
             return
           }
-          call.answer(undefined, { sdpTransform: raiseStartBitrate })
-          callRef.current = call
-          call.on('stream', (remote) => {
+          // Each screen comes in its own call, labelled by the host. A host without labels sends only its own.
+          const screen = cleanId(call.metadata?.screen) || 'host'
+          if (screen === peer.id) {
+            call.close()
+            return
+          }
+          // After a failed try, answer with the browser's own SDP: some browsers refuse the edited one.
+          const retrying = (waits.current.get(screen)?.tries ?? 0) > 0
+          call.answer(undefined, retrying ? {} : { sdpTransform: raiseStartBitrate })
+          const previous = calls.current.get(screen)
+          calls.current.set(screen, call)
+          previous?.close() // the old picture stays up until the new one arrives
+          if (!waits.current.has(screen)) awaitScreen(screen) // and if the new one never connects, ask again
+          call.startedAt = Date.now()
+          // The track shows up before the link works, and a link can stall without ever failing (the network
+          // part connects but the encryption handshake never finishes). The screen only counts as arrived once
+          // the whole connection is up; until then the wait keeps watching it and asks again if it stalls.
+          const pc = call.peerConnection
+          const up = () => {
+            const state = pc?.connectionState ?? pc?.iceConnectionState // older browsers only report ICE
+            return state === 'connected' || state === 'completed'
+          }
+          const show = () => {
+            if (calls.current.get(screen) !== call || !call.remote || !up()) return
             clearTimeout(timerRef.current)
-            setStream(remote)
-            setStatus('watching')
+            settleScreen(screen)
+            remotes.current.set(screen, call.remote)
+            render()
+          }
+          call.on('stream', (remote) => {
+            call.remote = remote
+            show()
           })
+          call.on('iceStateChanged', show)
+          pc?.addEventListener('connectionstatechange', () => {
+            if (pc.connectionState === 'failed') call.close() // PeerJS only closes on an ICE failure
+            else show()
+          })
+          // This screen's link failed (ICE gave up, the host's network changed): get a new one.
+          const lost = () => {
+            if (calls.current.get(screen) !== call) return
+            calls.current.delete(screen)
+            remotes.current.delete(screen)
+            if (listRef.current.some((x) => x.id === screen)) awaitScreen(screen, MEDIA_RETRY_MS)
+            render()
+          }
+          call.on('close', lost)
+          call.on('error', lost)
         })
 
         peer.on('error', (err) => {
@@ -332,16 +485,22 @@ export function useViewer() {
 
       connect(roomCode)
     },
-    [connect, fail],
+    [awaitScreen, connect, fail, render, settleScreen],
   )
   joinRef.current = join
 
-  /** Presents my screen to the room. Only works if the host granted permission. */
+  /** Presents my screen alongside the others. Only works if the host granted permission and a place is free. */
   const startShare = useCallback(async () => {
     setShareError('')
     const peer = peerRef.current
     const conn = connRef.current
     if (!peer || !conn || shareRef.current) return
+    const others = () => listRef.current.filter((x) => x.id !== peer.id).length
+    const FULL = `A sala já tem ${MAX_SCREENS} telas ao vivo. Espere alguém parar.`
+    if (others() >= MAX_SCREENS) {
+      setShareError(FULL)
+      return
+    }
 
     let media
     try {
@@ -350,21 +509,40 @@ export function useViewer() {
       if (err.name !== 'NotAllowedError') setShareError(`Não foi possível capturar a tela neste navegador. (${err.name})`)
       return
     }
+    // The room may have filled up, or the link changed, while the screen picker was open.
+    if (connRef.current !== conn || peerRef.current !== peer || others() >= MAX_SCREENS) {
+      media.getTracks().forEach((track) => track.stop())
+      if (connRef.current === conn) setShareError(FULL)
+      return
+    }
 
-    const call = peer.call(conn.peer, media)
+    const call = peer.call(conn.peer, media, { metadata: { screen: peer.id } })
+    if (!call) {
+      media.getTracks().forEach((track) => track.stop())
+      setShareError('Não foi possível enviar sua tela agora. Tente de novo em instantes.')
+      return
+    }
     tuneCall(call, DEFAULT_QUALITY)
     shareRef.current = { media, call }
     media.getVideoTracks()[0].addEventListener('ended', () => {
-      if (shareRef.current?.media === media) stopShare(true)
+      if (shareRef.current?.media === media) {
+        stopShare(true)
+        render()
+      }
     })
-    setLocalStream(media)
-  }, [stopShare])
+    render()
+  }, [render, stopShare])
+
+  const endShare = useCallback(() => {
+    stopShare(true)
+    render()
+  }, [render, stopShare])
 
   // Admin commands: the host checks the permission again before doing any of them.
   const kick = useCallback((target) => connRef.current?.send({ type: 'kick', target }), [])
   const setAdmin = useCallback((target, value) => connRef.current?.send({ type: 'set-admin', target, value }), [])
   const setSharer = useCallback((target, value) => connRef.current?.send({ type: 'set-sharer', target, value }), [])
-  const stopGuest = useCallback(() => connRef.current?.send({ type: 'stop-guest' }), [])
+  const stopGuest = useCallback((target) => connRef.current?.send({ type: 'stop-guest', target }), [])
   const changeCode = useCallback(
     (desired) =>
       new Promise((resolve) => {
@@ -389,7 +567,7 @@ export function useViewer() {
       const conn = connRef.current
       if (!conn) return
       if (conn.open) conn.send({ type: 'ping' })
-      const live = statusRef.current === 'watching' || statusRef.current === 'waiting'
+      const live = inRoom()
       if (live && (!conn.open || Date.now() - lastHeard.current > SILENCE_MS)) {
         connRef.current = null
         conn.close()
@@ -423,13 +601,12 @@ export function useViewer() {
 
   return {
     status,
-    stream: localStream ?? stream,
+    screens,
     error,
     code,
     roster,
     meId,
-    sharing,
-    presenting: Boolean(localStream),
+    presenting,
     shareError,
     messages,
     sendChat,
@@ -441,6 +618,6 @@ export function useViewer() {
     stopGuest,
     changeCode,
     startShare,
-    stopShare,
+    stopShare: endShare,
   }
 }

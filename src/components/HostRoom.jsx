@@ -3,10 +3,10 @@ import Chat from './Chat.jsx'
 import ChangeCode from './ChangeCode.jsx'
 import Icon from './Icon.jsx'
 import Participants from './Participants.jsx'
-import Stage from './Stage.jsx'
+import Screens from './Screens.jsx'
 import { useState } from 'react'
 import { useJoinSound } from '../hooks/useJoinSound.js'
-import { CAN_SHARE, QUALITIES, captureSurface } from '../lib/media.js'
+import { CAN_SHARE, MAX_SCREENS, QUALITIES, captureSurface } from '../lib/media.js'
 import { placeProblemText, roomLink } from '../lib/room.js'
 
 export default function HostRoom({
@@ -18,13 +18,13 @@ export default function HostRoom({
   quality,
   onSetQuality,
   participants,
-  stream,
-  source,
+  screens,
   error,
   audioFailed,
   onStop,
   onStopSharing,
   onStopGuest,
+  onStopGuests,
   onShareAgain,
   onKick,
   onSetModerator,
@@ -34,19 +34,27 @@ export default function HostRoom({
   onSendChat,
 }) {
   const [showPreview, setShowPreview] = useState(false)
-  const hostSharing = source.active && source.byId === 'host'
-  const guestSharing = source.active && !hostSharing
   useJoinSound(participants)
+  const shown = screens.map((s) => ({ ...s, mine: s.id === 'host' }))
+  const own = shown.find((s) => s.mine)
+  const guests = shown.filter((s) => !s.mine)
+  const full = screens.length >= MAX_SCREENS
   // Previewing a whole screen inside a page that sits on that screen makes an endless mirror that freezes the
   // machine (worse with two monitors), so that preview stays off unless asked for.
-  const mirrors = hostSharing && !showPreview && captureSurface(stream) === 'monitor'
+  const mirrors = own && !showPreview && captureSurface(own.stream) === 'monitor'
+  const badge =
+    screens.length > 1
+      ? `${screens.length} de ${MAX_SCREENS} telas ao vivo`
+      : own
+        ? 'Ao vivo'
+        : guests.length
+          ? `${guests[0].name} está espelhando`
+          : 'Sala aberta, sem transmissão'
   return (
     <main className="room">
       <div className="room-bar">
         <div className="room-meta">
-          <span className={source.active ? 'badge badge-live' : 'badge'}>
-            {hostSharing ? 'Ao vivo' : guestSharing ? `${source.byName} está espelhando` : 'Sala aberta, sem transmissão'}
-          </span>
+          <span className={screens.length ? 'badge badge-live' : 'badge'}>{badge}</span>
           {locked && (
             <span className="badge">
               <Icon name="lock" size={12} /> Com senha
@@ -54,19 +62,30 @@ export default function HostRoom({
           )}
         </div>
         <div className="room-actions">
-          {!hostSharing && CAN_SHARE && (
-            <button className="btn btn-primary" type="button" onClick={() => onShareAgain()}>
-              <Icon name="present" /> Espelhar minha tela
+          {!own && CAN_SHARE && (
+            <button
+              className="btn btn-primary"
+              type="button"
+              onClick={() => onShareAgain()}
+              disabled={full}
+              title={full ? `A sala já tem ${MAX_SCREENS} telas ao vivo` : undefined}
+            >
+              <Icon name="present" /> {guests.length ? 'Espelhar minha tela também' : 'Espelhar minha tela'}
             </button>
           )}
-          {hostSharing && (
+          {own && (
             <button className="btn btn-ghost" type="button" onClick={onStopSharing}>
-              Parar de espelhar
+              {guests.length ? 'Parar minha tela' : 'Parar de espelhar'}
             </button>
           )}
-          {guestSharing && (
-            <button className="btn btn-ghost" type="button" onClick={onStopGuest}>
-              Parar a tela de {source.byName}
+          {guests.length === 1 && (
+            <button className="btn btn-ghost" type="button" onClick={() => onStopGuest(guests[0].id)}>
+              Parar a tela de {guests[0].name}
+            </button>
+          )}
+          {guests.length > 1 && (
+            <button className="btn btn-ghost" type="button" onClick={onStopGuests}>
+              {own ? 'Parar todas as outras' : 'Parar todas as telas'}
             </button>
           )}
           <button className="btn btn-ghost" type="button" onClick={onStop}>
@@ -77,10 +96,14 @@ export default function HostRoom({
 
       <div className="room-grid">
         <div className="stage-col">
-          <Stage
-            stream={mirrors ? null : stream}
-            placeholder={
-              mirrors ? (
+          <Screens
+            screens={shown}
+            startMuted
+            canStop={(s) => !s.mine}
+            onStop={onStopGuest}
+            cover={(s) =>
+              s.mine &&
+              mirrors && (
                 <>
                   <span className="stage-empty-icon">
                     <Icon name="present" size={24} />
@@ -90,15 +113,24 @@ export default function HostRoom({
                     Mostrar prévia mesmo assim
                   </button>
                 </>
-              ) : (
-                <>
-                  <span className="stage-empty-icon">
-                    <Icon name="present" size={24} />
-                  </span>
-                  <span className="stage-empty-title">Ninguém está espelhando</span>
-                  <span>Quem entrar fica esperando na sala. Use "Espelhar minha tela" quando quiser começar.</span>
-                </>
               )
+            }
+            extra={
+              <>
+                <span className="stage-empty-icon">
+                  <Icon name="present" size={22} />
+                </span>
+                <span>Cabe mais 1 tela. Quem tem permissão pode espelhar junto.</span>
+              </>
+            }
+            placeholder={
+              <>
+                <span className="stage-empty-icon">
+                  <Icon name="present" size={24} />
+                </span>
+                <span className="stage-empty-title">Ninguém está espelhando</span>
+                <span>Quem entrar fica esperando na sala. Use "Espelhar minha tela" quando quiser começar.</span>
+              </>
             }
           />
           {error && (
@@ -126,10 +158,18 @@ export default function HostRoom({
               ))}
             </div>
             <span className="field-hint">
-              {QUALITIES[quality].detail}. A internet de envio se divide entre todos que assistem.
+              {screens.length > 1
+                ? `Com ${screens.length} telas ao mesmo tempo, cada uma vai a 720p para a sua internet de envio dar conta.`
+                : `${QUALITIES[quality].detail}. A internet de envio se divide entre todos que assistem.`}
             </span>
           </div>
-          {hostSharing && !source.audio && (
+          {guests.some((s) => s.audio) && (
+            <p className="side-note">
+              O som das telas dos convidados começa desligado para não voltar na sua transmissão. Use o alto-falante
+              da tela para ouvir.
+            </p>
+          )}
+          {own && !own.audio && (
             <p className="side-note">
               Sem áudio nesta transmissão. Ao escolher o que espelhar, deixe ligada a opção "Compartilhar áudio
               do sistema" (tela inteira) ou "Compartilhar áudio da aba" (aba do navegador). No Chrome ou Edge
