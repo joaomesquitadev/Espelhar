@@ -78,11 +78,7 @@ export default function HostRoom({
               {guests.length ? 'Parar minha tela' : 'Parar de espelhar'}
             </button>
           )}
-          {guests.length === 1 && (
-            <button className="btn btn-ghost" type="button" onClick={() => onStopGuest(guests[0].id)}>
-              Parar a tela de {guests[0].name}
-            </button>
-          )}
+          {/* One guest's screen is stopped by the X on that screen; the bar only offers stopping them all. */}
           {guests.length > 1 && (
             <button className="btn btn-ghost" type="button" onClick={onStopGuests}>
               {own ? 'Parar todas as outras' : 'Parar todas as telas'}

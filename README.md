@@ -35,7 +35,7 @@ Alternativa para aplicativos que não têm espelhamento de tela (ou que removera
 | Início | **Espelhar minha tela** / **Só criar a sala, espelhar depois** | Cria a sala com ou sem transmissão imediata |
 | Início | **Entrar na sala** | Entra pelo código informado |
 | Sala (anfitrião) | **Espelhar minha tela** / **Parar de espelhar** | Inicia ou interrompe a transmissão (com convidados espelhando: **Espelhar minha tela também** / **Parar minha tela**) |
-| Sala (anfitrião) | **Parar a tela de…** / **Parar todas as outras** | Encerra a tela de um convidado ou de todos |
+| Sala (anfitrião) | **Parar todas as outras** (com 2 ou mais convidados espelhando) | Encerra a tela de todos os convidados; a de um só se para pelo X sobre ela |
 | Sala (todos) | **Grade** / **Destaque** | Mostra as telas lado a lado ou uma grande com as outras em miniatura (clique na miniatura para destacá-la) |
 | Sala (todos) | Botões sobre cada tela | Ouvir esta tela, destacar, e (anfitrião e admins) parar a tela daquela pessoa |
 | Sala (anfitrião) | **Encerrar sala** | Fecha a sala para todos |
