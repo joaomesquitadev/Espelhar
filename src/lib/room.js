@@ -145,7 +145,30 @@ const STUN_URLS = [
   'stun:global.stun.twilio.com:3478',
 ]
 
-const PEER_OPTIONS = { config: { iceServers: [{ urls: STUN_URLS }], iceCandidatePoolSize: 4 } }
+// VPNs (Cloudflare WARP / 1.1.1.1, NordVPN, corporate VPNs...) and strict networks block the direct path between
+// two browsers, so those people need a TURN relay. The browser still tries the direct path first and only falls
+// back to the relay when it fails, so the relay's bandwidth is spent only on the people who need it.
+// Set VITE_TURN_URLS (comma separated), VITE_TURN_USER and VITE_TURN_PASS; without them only STUN is used.
+// Most VPN-friendly first: TLS on 443 looks like ordinary HTTPS, then TCP, then plain UDP.
+const turnRank = (url) => (url.startsWith('turns:') ? 0 : url.includes('transport=tcp') ? 1 : 2)
+
+function turnServers() {
+  const urls = (import.meta.env.VITE_TURN_URLS ?? '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean)
+    .sort((x, y) => turnRank(x) - turnRank(y))
+  const username = import.meta.env.VITE_TURN_USER
+  const credential = import.meta.env.VITE_TURN_PASS
+  if (!urls.length || !username || !credential) return []
+  return [{ urls, username, credential }]
+}
+
+const TURN_SERVERS = turnServers()
+if (!TURN_SERVERS.length)
+  console.warn('Espelhar: sem servidor TURN (VITE_TURN_URLS/USER/PASS). Quem estiver atrás de VPN pode não conseguir entrar.')
+
+const PEER_OPTIONS = { config: { iceServers: [{ urls: STUN_URLS }, ...TURN_SERVERS], iceCandidatePoolSize: 4 } }
 
 /**
  * Keeps a peer registered with the signalling server. The server forgets a peer that misses its heartbeats

@@ -52,7 +52,7 @@ O app não define atalhos de teclado próprios.
 
 ## Limitações
 
-- Atrás de NAT restritivo ou de uma VPN (como a 1.1.1.1/WARP da Cloudflare) a conexão direta pode falhar, pois não há servidor de relay. Desligar a VPN ou trocar de rede costuma resolver.
+- Atrás de NAT restritivo ou de uma VPN (como a 1.1.1.1/WARP da Cloudflare) a conexão direta falha. Para essas pessoas o vídeo passa por um servidor TURN (relay), configurado pelas variáveis `VITE_TURN_*`. Sem elas, essas pessoas podem não conseguir entrar. O relay só é usado quando a conexão direta não funciona, e o consumo dele depende do plano contratado no provedor.
 - Sem backend próprio: a sinalização usa o servidor público do PeerJS.
 - A qualidade real depende da velocidade de envio do anfitrião, dividida entre todos que assistem. Toda tela passa pelo anfitrião, então várias telas ao mesmo tempo multiplicam o que ele envia (3 telas para 10 pessoas = 30 vídeos saindo do anfitrião).
 - Fechar a aba do anfitrião fecha a sala para todos.
@@ -73,6 +73,8 @@ Veja [`.env.example`](.env.example). Nunca commite o arquivo `.env`.
 | --- | --- |
 | `VITE_IPGEOLOCATION_KEY` | Chave da API ipgeolocation.io (consulta de cidade) |
 | `VITE_SITE_URL` | URL pública do site, sem barra final (pré-visualização de links) |
+| `VITE_TURN_URLS` | Endereços do servidor TURN, separados por vírgula (inclua `turns:…:443?transport=tcp`, que passa pela maioria das VPNs) |
+| `VITE_TURN_USER` / `VITE_TURN_PASS` | Usuário e senha do servidor TURN |
 
 ## Estrutura
 
