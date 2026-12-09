@@ -4,9 +4,9 @@ import Icon from './Icon.jsx'
 import ChangeCode from './ChangeCode.jsx'
 import CopyButton from './CopyButton.jsx'
 import Participants from './Participants.jsx'
-import Stage from './Stage.jsx'
+import Screens from './Screens.jsx'
 import { useJoinSound } from '../hooks/useJoinSound.js'
-import { CAN_SHARE } from '../lib/media.js'
+import { CAN_SHARE, MAX_SCREENS } from '../lib/media.js'
 import { roomLink } from '../lib/room.js'
 
 function Message({ title, text, children }) {
@@ -65,11 +65,10 @@ function PasswordPrompt({ error, onSubmit, onLeave }) {
 export default function ViewerRoom({
   code,
   status,
-  stream,
+  screens,
   error,
   roster,
   meId,
-  sharing,
   presenting,
   shareError,
   onStartShare,
@@ -85,10 +84,7 @@ export default function ViewerRoom({
   messages,
   onSendChat,
 }) {
-  const [muted, setMuted] = useState(false)
-  const [volume, setVolume] = useState(1)
   useJoinSound(roster.list, { selfId: meId })
-
 
   if (status === 'password') {
     return (
@@ -147,18 +143,25 @@ export default function ViewerRoom({
   const waiting = status === 'waiting'
   const me = roster.list.find((p) => p.id === meId)
   const canShare = (Boolean(me?.share) || Boolean(me?.mod)) && CAN_SHARE
-  const noAudio = !sharing.audio
-  const othersSharing = sharing.active && sharing.byId !== meId
   const isAdmin = Boolean(me?.mod)
-  const guestSharing = sharing.active && sharing.byId !== meId && sharing.byId !== 'host'
+  const others = screens.filter((s) => !s.mine)
+  const full = others.length >= MAX_SCREENS
+  const badge =
+    screens.length > 1
+      ? `${screens.length} telas ao vivo`
+      : presenting
+        ? 'Você está espelhando'
+        : watching
+          ? 'Assistindo'
+          : waiting
+            ? 'Aguardando'
+            : 'Conectando'
 
   return (
     <main className="room">
       <div className="room-bar">
         <div className="room-meta">
-          <span className={watching ? 'badge badge-live' : 'badge'}>
-            {presenting ? 'Você está espelhando' : watching ? 'Assistindo' : waiting ? 'Aguardando' : 'Conectando'}
-          </span>
+          <span className={watching ? 'badge badge-live' : 'badge'}>{badge}</span>
           <span className="meta mono">{code}</span>
         </div>
         <div className="room-actions">
@@ -166,20 +169,12 @@ export default function ViewerRoom({
             <button
               className={presenting ? 'btn btn-ghost' : 'btn btn-primary'}
               type="button"
-              onClick={presenting ? () => onStopShare(true) : onStartShare}
-              disabled={!presenting && othersSharing}
+              onClick={presenting ? onStopShare : onStartShare}
+              disabled={!presenting && full}
+              title={!presenting && full ? `A sala já tem ${MAX_SCREENS} telas ao vivo` : undefined}
             >
-              <Icon name="present" /> {presenting ? 'Parar de espelhar' : 'Espelhar minha tela'}
-            </button>
-          )}
-          {isAdmin && guestSharing && (
-            <button className="btn btn-ghost" type="button" onClick={onStopGuest}>
-              Parar a tela de {sharing.byName}
-            </button>
-          )}
-          {watching && !presenting && (
-            <button className="btn btn-ghost" type="button" disabled={noAudio} onClick={() => setMuted(!muted)}>
-              <Icon name={muted ? 'mute' : 'volume'} /> {muted ? 'Ativar som' : 'Silenciar'}
+              <Icon name="present" />{' '}
+              {presenting ? 'Parar de espelhar' : others.length ? 'Espelhar minha tela também' : 'Espelhar minha tela'}
             </button>
           )}
           <button className="btn btn-ghost" type="button" onClick={onLeave}>
@@ -190,43 +185,11 @@ export default function ViewerRoom({
 
       <div className="room-grid">
         <div className="stage-col">
-          <Stage
-            stream={stream}
-            muted={presenting || muted}
-            volume={volume}
-            onBlocked={() => setMuted(true)}
-            controls={
-              watching &&
-              !presenting && (
-                <>
-                  <button
-                    className="icon-btn"
-                    type="button"
-                    onClick={() => setMuted(!muted)}
-                    disabled={noAudio}
-                    aria-label={muted ? 'Ativar som' : 'Silenciar'}
-                    title={muted ? 'Ativar som' : 'Silenciar'}
-                  >
-                    <Icon name={muted ? 'mute' : 'volume'} />
-                  </button>
-                  <input
-                    className="volume"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.05"
-                    value={muted ? 0 : volume}
-                    disabled={noAudio}
-                    aria-label="Volume"
-                    onChange={(e) => {
-                      const next = Number(e.target.value)
-                      setVolume(next)
-                      setMuted(next === 0)
-                    }}
-                  />
-                </>
-              )
-            }
+          <Screens
+            screens={screens}
+            // Admins can end another guest's screen; the host's screen is only the host's to stop.
+            canStop={(s) => isAdmin && !s.mine && s.id !== 'host'}
+            onStop={onStopGuest}
             placeholder={
               <>
                 <span className="spinner" aria-hidden="true" />
@@ -241,11 +204,8 @@ export default function ViewerRoom({
               {shareError}
             </p>
           )}
-          {watching && !presenting && sharing.active && !sharing.audio && (
+          {others.length === 1 && others[0].stream && !others[0].audio && (
             <p className="side-note">Esta transmissão está sem áudio.</p>
-          )}
-          {watching && !presenting && muted && sharing.audio && (
-            <p className="side-note">O som está desligado. Use "Ativar som" para ouvir.</p>
           )}
           {canShare && !presenting && !shareError && (
             <p className="side-note">Você pode espelhar a sua tela nesta sala.</p>

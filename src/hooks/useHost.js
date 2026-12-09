@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { DEFAULT_QUALITY, applyQuality, captureScreen, tuneCall } from '../lib/media.js'
+import { DEFAULT_QUALITY, MAX_SCREENS, applyQuality, captureScreen, tuneCall } from '../lib/media.js'
 import { every } from '../lib/ticker.js'
 import {
   CODE_LENGTH,
@@ -28,20 +28,41 @@ const MAX_CHATS = 8 // per connection, per CHAT_WINDOW_MS
 const CHAT_WINDOW_MS = 10000
 const SWEEP_MS = 5000
 const SILENCE_MS = 75000 // a viewer that says nothing for this long (no ping, every 5 s) is treated as gone
-const NO_SOURCE = { active: false, byId: '', byName: '', audio: false }
+const RESEND_GAP_MS = 4000 // a viewer may ask for one screen again at most this often
+const GUEST_START_MS = 20000 // a guest's screen that has not arrived by then gives its place back
 
-function sharingInfo(s) {
-  if (s.media) return { active: true, byId: 'host', byName: s.name || 'Anfitrião', audio: s.media.getAudioTracks().length > 0 }
-  if (s.guest) {
-    const byName = s.entries.get(s.guest.id)?.name ?? ''
-    return { active: true, byId: s.guest.id, byName, audio: s.guest.stream.getAudioTracks().length > 0 }
+/** The screens on show: the host's first, then guests in the order they started. Guests still connecting are left out. */
+function liveScreens(s) {
+  const list = []
+  if (s.media) list.push({ id: 'host', name: s.name || 'Anfitrião', stream: s.media })
+  for (const [id, guest] of s.guests) if (guest.stream) list.push({ id, name: s.entries.get(id)?.name ?? '', stream: guest.stream })
+  return list
+}
+
+/** Places taken, guests still connecting included, so two people cannot grab the last one at once. */
+const usedSlots = (s) => (s.media ? 1 : 0) + s.guests.size
+
+const hasAudio = (stream) => stream.getAudioTracks().length > 0
+
+/** What viewers are told about the screens: never the streams themselves. */
+const describe = (screens) => screens.map(({ id, name, stream }) => ({ id, name, audio: hasAudio(stream) }))
+
+/** One call per viewer and per screen: `viewer|screen`. Peer ids never contain '|'. */
+const callKey = (viewer, screen) => `${viewer}|${screen}`
+
+/** Closes every outgoing call that `match(viewer, screen)` picks. */
+function closeCalls(s, match) {
+  for (const [key, call] of s.calls) {
+    const [viewer, screen] = key.split('|')
+    if (!match(viewer, screen)) continue
+    s.calls.delete(key)
+    call.close()
   }
-  return NO_SOURCE
 }
 
 /**
- * The room outlives any single broadcast: `status` is live while the room exists,
- * and `source` says who (host, a guest with permission, or nobody) is sharing right now.
+ * The room outlives any single broadcast: `status` is live while the room exists, and `screens` lists what
+ * is being shown right now: the host's own screen and up to three more from guests with permission.
  * status: idle | starting | live
  */
 export function useHost() {
@@ -49,8 +70,7 @@ export function useHost() {
   const [code, setCode] = useState('')
   const [locked, setLocked] = useState(false)
   const [participants, setParticipants] = useState([])
-  const [stream, setStream] = useState(null)
-  const [source, setSource] = useState(NO_SOURCE)
+  const [screens, setScreens] = useState([])
   const [error, setError] = useState('')
   const [name, setName] = useState('')
   const [place, setPlace] = useState('')
@@ -69,6 +89,7 @@ export function useHost() {
     current.sweep?.()
     for (const entry of current.entries.values()) entry.conn.send({ type: 'closed' })
     current.media?.getTracks().forEach((track) => track.stop())
+    for (const guest of current.guests.values()) clearTimeout(guest.timer)
     if (options?.immediate === true) current.peer.destroy()
     else setTimeout(() => current.peer.destroy(), 300) // lets the goodbye leave before the connections drop
     setMessages([])
@@ -76,8 +97,7 @@ export function useHost() {
     setCode('')
     setLocked(false)
     setParticipants([])
-    setStream(null)
-    setSource(NO_SOURCE)
+    setScreens([])
   }, [])
 
   /** Publishes the roster to React state and to every viewer. */
@@ -113,43 +133,71 @@ export function useHost() {
     [addChat],
   )
 
-  /** Sends the current video to one viewer, replacing any earlier call to them. */
-  const sendTo = useCallback((s, id, stream) => {
-    s.calls.get(id)?.close()
-    const call = s.peer.call(id, stream)
-    s.calls.set(id, call)
+  /**
+   * Sends one screen to one viewer, replacing any earlier call for that pair. The call carries the screen's id
+   * so the viewer knows which tile it belongs to. Nobody is sent their own screen back.
+   */
+  const sendTo = useCallback((s, viewer, screen, stream) => {
+    const key = callKey(viewer, screen)
+    s.calls.get(key)?.close()
+    s.calls.delete(key)
+    if (viewer === screen) return
+    // While the signalling link is reconnecting PeerJS returns no call at all. The video goes out again once the
+    // link is back (see `attach`), and the viewer also asks for it again if it does not arrive.
+    if (s.peer.disconnected || s.peer.destroyed) return
+    const call = s.peer.call(viewer, stream, { metadata: { screen } })
+    if (!call) return
+    s.calls.set(key, call)
     call.on('close', () => {
-      if (s.calls.get(id) === call) s.calls.delete(id)
+      if (s.calls.get(key) === call) s.calls.delete(key)
     })
-    tuneCall(call, s.quality)
+    tuneCall(call, s.quality, s.multi)
   }, [])
 
-  /** Tells everyone what is being shown; `callAll` also (re)sends the video to every viewer. */
-  const publish = useCallback((callAll = false) => {
-    const s = session.current
-    if (!s) return
-    const current = s.media ?? s.guest?.stream ?? null
-    const info = sharingInfo(s)
-    setStream(current)
-    setSource(info)
-    for (const [id, entry] of s.entries) {
-      entry.conn.send({ type: 'sharing', ...info })
-      if (callAll && current && id !== s.guest?.id) sendTo(s, id, current)
-    }
-  }, [sendTo])
-
-  const stopGuest = useCallback(
-    (notify) => {
+  /**
+   * Tells everyone what is being shown; `started` (a screen id) also sends that screen to every viewer.
+   * Going from one screen to several (or back) retunes every outgoing video: 720p each when there are several.
+   */
+  const publish = useCallback(
+    (started) => {
       const s = session.current
-      const guest = s?.guest
+      if (!s) return
+      const live = liveScreens(s)
+      const multi = live.length > 1
+      if (multi !== s.multi) {
+        s.multi = multi
+        for (const call of s.calls.values()) tuneCall(call, s.quality, multi)
+      }
+      setScreens(live.map(({ id, name, stream }) => ({ id, name, stream, audio: hasAudio(stream) })))
+      const list = describe(live)
+      const fresh = started && live.find((screen) => screen.id === started)
+      for (const [id, entry] of s.entries) {
+        entry.conn.send({ type: 'sharing', list })
+        if (fresh) sendTo(s, id, fresh.id, fresh.stream)
+      }
+    },
+    [sendTo],
+  )
+
+  /** Ends one guest's screen; `notify` tells that guest to stop capturing, `reason` explains why. */
+  const stopGuest = useCallback(
+    (id, notify, reason) => {
+      const s = session.current
+      const guest = s?.guests.get(id)
       if (!guest) return
-      s.guest = null
+      s.guests.delete(id)
+      clearTimeout(guest.timer)
       guest.call.close()
-      if (notify) s.entries.get(guest.id)?.conn.send({ type: 'stop-share' })
+      closeCalls(s, (_, screen) => screen === id)
+      if (notify) s.entries.get(id)?.conn.send(reason ? { type: 'share-denied', reason } : { type: 'stop-share' })
       publish()
     },
     [publish],
   )
+
+  const stopGuests = useCallback(() => {
+    for (const id of Array.from(session.current?.guests.keys() ?? [])) stopGuest(id, true)
+  }, [stopGuest])
 
   const stopSharing = useCallback(() => {
     const s = session.current
@@ -162,24 +210,35 @@ export function useHost() {
       old.removeTrack(track)
     })
     s.media = null
-    for (const call of s.calls.values()) call.close()
-    s.calls.clear()
+    closeCalls(s, (_, screen) => screen === 'host')
     publish()
   }, [publish])
 
+  /** Shows the host's screen alongside whatever guests are showing; a new capture replaces the host's old one. */
   const beginBroadcast = useCallback(
     (media) => {
       const s = session.current
-      s.media?.getTracks().forEach((track) => track.stop())
-      s.media = null
-      if (s.guest) stopGuest(true)
+      if (s.media) {
+        s.media.getTracks().forEach((track) => track.stop())
+        closeCalls(s, (_, screen) => screen === 'host')
+      }
       s.media = media
       media.getVideoTracks()[0].addEventListener('ended', () => {
         if (session.current?.media === media) stopSharing()
       })
-      publish(true)
+      publish('host')
     },
-    [publish, stopGuest, stopSharing],
+    [publish, stopSharing],
+  )
+
+  /** Forgets everything sent to or received from a viewer who is gone. */
+  const forget = useCallback(
+    (s, id) => {
+      stopGuest(id, false)
+      closeCalls(s, (viewer) => viewer === id)
+      s.entries.delete(id)
+    },
+    [stopGuest],
   )
 
   const removeViewer = useCallback(
@@ -187,8 +246,7 @@ export function useHost() {
       const s = session.current
       const entry = s?.entries.get(id)
       if (!entry) return
-      if (s.guest?.id === id) stopGuest(false)
-      s.entries.delete(id)
+      forget(s, id)
       s.mods.delete(id)
       s.sharers.delete(id)
       s.banned.add(id)
@@ -196,7 +254,7 @@ export function useHost() {
       setTimeout(() => entry.conn.close(), 300)
       sync()
     },
-    [stopGuest, sync],
+    [forget, sync],
   )
 
   /** Removes a viewer who left, closed the tab or went silent. Unlike a kick, they may come back. */
@@ -205,14 +263,11 @@ export function useHost() {
       const s = session.current
       const entry = s?.entries.get(id)
       if (!entry) return
-      if (s.guest?.id === id) stopGuest(false)
-      s.entries.delete(id)
-      s.calls.get(id)?.close()
-      s.calls.delete(id)
+      forget(s, id)
       entry.conn.close()
       sync()
     },
-    [stopGuest, sync],
+    [forget, sync],
   )
 
   const setModerator = useCallback(
@@ -223,7 +278,7 @@ export function useHost() {
       else {
         s.mods.delete(id)
         // Losing admin also ends a screen they were presenting under that permission.
-        if (s.guest?.id === id && !s.sharers.has(id)) stopGuest(true)
+        if (!s.sharers.has(id)) stopGuest(id, true)
       }
       sync()
     },
@@ -238,7 +293,7 @@ export function useHost() {
       if (value) s.sharers.add(id)
       else {
         s.sharers.delete(id)
-        if (s.guest?.id === id && !s.mods.has(id)) stopGuest(true)
+        if (!s.mods.has(id)) stopGuest(id, true)
       }
       sync()
     },
@@ -323,17 +378,27 @@ export function useHost() {
             conn.send({ type: 'granted' })
             conn.send({ type: 'chat-history', list: s.chat })
             sync()
-            conn.send({ type: 'sharing', ...sharingInfo(s) })
-            const current = s.media ?? s.guest?.stream
-            if (current && s.guest?.id !== conn.peer) sendTo(s, conn.peer, current)
+            const live = liveScreens(s)
+            conn.send({ type: 'sharing', list: describe(live) })
+            for (const screen of live) sendTo(s, conn.peer, screen.id, screen.stream)
           } else if (msg.type === 'place') {
             const entry = s.entries.get(conn.peer)
             if (entry?.conn === conn) {
               entry.place = cleanPlace(msg.place)
               sync()
             }
+          } else if (msg.type === 'resend') {
+            // The viewer is in the room but one screen never arrived (or its link failed): send that one again.
+            const screen = known?.conn === conn ? liveScreens(s).find((x) => x.id === msg.screen) : undefined
+            if (screen) {
+              known.resent ??= new Map()
+              if (now - (known.resent.get(screen.id) ?? 0) > RESEND_GAP_MS) {
+                known.resent.set(screen.id, now)
+                sendTo(s, conn.peer, screen.id, screen.stream)
+              }
+            }
           } else if (msg.type === 'share-stop') {
-            if (s.guest?.id === conn.peer) stopGuest(false)
+            stopGuest(conn.peer, false)
           } else if (s.entries.get(conn.peer)?.conn === conn && s.mods.has(conn.peer)) {
             // Admins can do what the host does, except touch the host or themselves.
             const target = typeof msg.target === 'string' ? msg.target : ''
@@ -341,7 +406,7 @@ export function useHost() {
             if (msg.type === 'kick' && others) removeViewer(target)
             else if (msg.type === 'set-admin' && others) setModerator(target, Boolean(msg.value))
             else if (msg.type === 'set-sharer' && others) setSharer(target, Boolean(msg.value))
-            else if (msg.type === 'stop-guest') stopGuest(true)
+            else if (msg.type === 'stop-guest' && others) stopGuest(target, true)
             else if (msg.type === 'change-code') {
               actions.current.changeCode(String(msg.code ?? '')).then((result) => {
                 if (result.error) conn.send({ type: 'code-error', error: result.error })
@@ -358,39 +423,58 @@ export function useHost() {
         conn.on('close', () => {
           const entry = s.entries.get(conn.peer)
           if (entry?.conn === conn) {
-            if (s.guest?.id === conn.peer) stopGuest(false)
-            s.entries.delete(conn.peer)
+            forget(s, conn.peer)
             sync()
           }
         })
       })
 
-      // A guest with permission sends its screen here; the host relays it to everyone else.
+      // A guest with permission sends its screen here; the host relays it to everyone else. The place is taken
+      // as soon as the call comes in, so two guests cannot both get the last one.
       peer.on('call', (call) => {
         const s = session.current
         if (!s) return
         const id = call.peer
         const entry = s.entries.get(id)
-        const reason = !entry || !(s.sharers.has(id) || s.mods.has(id)) ? 'forbidden' : s.media || s.guest ? 'busy' : ''
+        const allowed = entry && (s.sharers.has(id) || s.mods.has(id))
+        const replacing = s.guests.has(id) // the same person sharing something else
+        const reason = !allowed ? 'forbidden' : !replacing && usedSlots(s) >= MAX_SCREENS ? 'full' : ''
         if (reason) {
           entry?.conn.send({ type: 'share-denied', reason })
           call.close()
           return
         }
+        if (replacing) stopGuest(id, false)
+        const guest = { call, stream: null, timer: 0 }
+        s.guests.set(id, guest)
+        guest.timer = setTimeout(() => {
+          if (s.guests.get(id) === guest && !guest.stream) stopGuest(id, true, 'failed')
+        }, GUEST_START_MS)
         call.answer()
         call.on('stream', (remote) => {
-          if (s.guest?.call === call || s.media || s.guest) return
-          s.guest = { id, call, stream: remote }
-          publish(true)
+          if (s.guests.get(id) !== guest || guest.stream) return
+          clearTimeout(guest.timer)
+          guest.stream = remote
+          publish(id)
         })
         call.on('close', () => {
-          if (s.guest?.call === call) stopGuest(false)
+          if (s.guests.get(id) === guest) stopGuest(id, false)
         })
+      })
+
+      // Back on the signalling server after a blip: anyone left without a screen gets it now.
+      peer.on('open', () => {
+        const s = session.current
+        if (!s || s.peer !== peer) return
+        const live = liveScreens(s)
+        for (const viewer of s.entries.keys())
+          for (const screen of live)
+            if (viewer !== screen.id && !s.calls.has(callKey(viewer, screen.id))) sendTo(s, viewer, screen.id, screen.stream)
       })
 
       peer.on('error', () => {})
     },
-    [addChat, dropViewer, publish, removeViewer, sendTo, setModerator, setSharer, stopGuest, sync],
+    [addChat, dropViewer, forget, publish, removeViewer, sendTo, setModerator, setSharer, stopGuest, sync],
   )
 
   /** Explains a failed capture; a failure while asking for audio offers a retry without it. */
@@ -431,7 +515,8 @@ export function useHost() {
           name: cleanName(hostName),
           place: knownPlace(),
           media: null,
-          guest: null,
+          guests: new Map(), // peer id -> { call, stream (null until it arrives), timer }
+          multi: false, // more than one screen live: each goes out at 720p
           entries: new Map(),
           mods: new Set(),
           sharers: new Set(),
@@ -482,20 +567,31 @@ export function useHost() {
   /** Starts a new broadcast in a room that is already open. */
   const shareAgain = useCallback(
     async ({ audio = true } = {}) => {
-    setError('')
-    setAudioFailed(false)
-    let media
-    try {
-      media = await captureScreen(session.current?.quality, audio)
-    } catch (err) {
-      reportCaptureError(err, audio)
-      return
-    }
-    if (!session.current) {
-      media.getTracks().forEach((track) => track.stop())
-      return
-    }
-    beginBroadcast(media)
+      setError('')
+      setAudioFailed(false)
+      const full = () => {
+        const s = session.current
+        return s && !s.media && usedSlots(s) >= MAX_SCREENS
+      }
+      const FULL = `A sala já tem ${MAX_SCREENS} telas ao vivo. Pare uma delas para espelhar a sua.`
+      if (full()) {
+        setError(FULL)
+        return
+      }
+      let media
+      try {
+        media = await captureScreen(session.current?.quality, audio)
+      } catch (err) {
+        reportCaptureError(err, audio)
+        return
+      }
+      // The room may have closed, or filled up, while the screen picker was open.
+      if (!session.current || full()) {
+        media.getTracks().forEach((track) => track.stop())
+        if (session.current) setError(FULL)
+        return
+      }
+      beginBroadcast(media)
     },
     [beginBroadcast, reportCaptureError],
   )
@@ -543,7 +639,7 @@ export function useHost() {
     s.quality = next
     setQualityState(next)
     applyQuality(s.media, next)
-    for (const call of s.calls.values()) tuneCall(call, next)
+    for (const call of s.calls.values()) tuneCall(call, next, s.multi)
   }, [])
 
   actions.current.changeCode = changeCode
@@ -562,8 +658,7 @@ export function useHost() {
     code,
     locked,
     participants,
-    stream,
-    source,
+    screens,
     error,
     audioFailed,
     name,
@@ -576,7 +671,8 @@ export function useHost() {
     messages,
     sendChat,
     stopSharing,
-    stopGuest: () => stopGuest(true),
+    stopGuest: (id) => stopGuest(id, true),
+    stopGuests,
     shareAgain,
     kick: removeViewer,
     setModerator,

@@ -69,12 +69,26 @@ export function applyQuality(media, quality) {
   track.applyConstraints({ frameRate: { ideal: q.fps } }).catch(() => {})
 }
 
-/** Sets bitrate, frame rate and picture size ceilings on an outgoing call once it is connected. */
-export function tuneCall(call, quality) {
+/** How many screens a room shows at once. Every one of them leaves the host's upload once per viewer. */
+export const MAX_SCREENS = 4
+const MULTI_HEIGHT = 720 // with more than one screen live, each goes out at this size so the host's upload keeps up
+
+/** The encoder settings for a preset; `multi` (more than one screen live) caps each screen at 720p and half the bitrate. */
+function encodingFor(quality, multi) {
   const q = QUALITIES[quality] ?? QUALITIES[DEFAULT_QUALITY]
+  return multi ? { ...q, height: MULTI_HEIGHT, bitrate: Math.round(q.bitrate / 2) } : q
+}
+
+/**
+ * Sets bitrate, frame rate and picture size ceilings on an outgoing call once it is connected.
+ * Calling it again on the same call updates the ceilings (the room went from one screen to several, or back).
+ */
+export function tuneCall(call, quality, multi = false) {
   const pc = call?.peerConnection
   if (!pc) return
+  call.tune = { quality, multi }
   const apply = () => {
+    const q = encodingFor(call.tune.quality, call.tune.multi)
     for (const sender of pc.getSenders()) {
       if (sender.track?.kind !== 'video') continue
       try {
@@ -92,10 +106,12 @@ export function tuneCall(call, quality) {
     }
   }
   if (pc.connectionState === 'connected') apply()
-  else
+  else if (!call.tuneWaiting) {
+    call.tuneWaiting = true
     pc.addEventListener('connectionstatechange', () => {
       if (pc.connectionState === 'connected') apply()
     })
+  }
 }
 
 const VIDEO_CODECS = /^(VP8|VP9|H264|AV1)$/i
